@@ -1,114 +1,113 @@
-# mini-ipfs
+# Mini-IPFS
 
-A simplified IPFS storage. Nodes store files as content-addressed chunks
-in Postgres and replicate them over plain HTTP. An uploader service generates
-PNG images and pushes them to a node.
+Упрощенная реализация распределенной файловой системы с адресацией по содержимому (Content Addressing). Файлы разбиваются на чанки, хешируются, а метаданные хранятся в манифесте. Поддерживается P2P-репликация блоков между независимыми нодами.
 
-## How it works
+## Архитектура
 
-- Upload: the file is cut into 256 KiB chunks; each chunk's CID is its hex SHA-256.
-- Manifest: JSON `{filename, size, chunk_size, chunks[]}`. Its CID is the SHA-256
-  of the canonical JSON (sorted keys), so it is identical on every node.
-- Download: manifest -> chunks (local first, peer on a miss) -> assembly with a
-  per-chunk hash check.
-- Replication: after an upload the node pushes the file to its peers in the
-  background (`PUT /files?replicate=false`). Missing blocks and manifests are
-  also pulled on demand and cached locally.
-- Discovery: `IPFS_PEER` is a seed address. Nodes announce themselves to it,
-  merge the peer lists from replies, and gossip new addresses further, so a
-  joining node becomes visible to the whole network without reconfiguration.
+- **ipfs-node** — ядро системы. Хранит блоки и манифесты, обслуживает HTTP-запросы, обменивается данными с пирами.
+- **uploader** — клиентский сервис. Генерирует тестовые данные (изображения) и загружает их в кластер нод.
+- **Хранилище** — PostgreSQL (для полноценного развертывания) или in-memory (для локальной демонстрации логики без БД).
 
-Real IPFS uses libp2p and multihash CIDs; here it is plain HTTP and hex SHA-256.
+## Зависимости
 
-## Services
+- Python 3.12+
+- Docker & Docker Compose (для развертывания с PostgreSQL)
+- Библиотеки: `fastapi`, `uvicorn`, `httpx`, `pydantic`, `psycopg`, `pytest`
 
-| Service  | URL                   | Swagger                        |
-|----------|-----------------------|--------------------------------|
-| node1    | http://localhost:8001 | http://localhost:8001/docs     |
-| node2    | http://localhost:8002 | http://localhost:8002/docs     |
-| uploader | http://localhost:8003 | http://localhost:8003/docs     |
-| node3 (optional) | http://localhost:8004 | http://localhost:8004/docs |
+## Установка
 
-## Run
+Перейти в директорию проекта:
 
-Requires Docker with the Compose v2 plugin (`docker compose`).
+    cd mini-ipfs
 
-```bash
-docker compose up -d --build
-```
+Создать и активировать виртуальное окружение:
 
-Upload a file and download it from the other node:
+    python -m venv .venv
+    .venv\Scripts\activate     # Windows
+    source .venv/bin/activate  # Linux/Mac
 
-```bash
-curl -X PUT -F "file=@some.png" http://localhost:8001/files
-# {"cid":"...","size":...,"chunks":...}
-curl -o out.png http://localhost:8002/files/<cid>
-```
+Установить зависимости:
 
-Generate an image and upload it (the uploader does both):
+    python -m pip install -r requirements-dev.txt
 
-```bash
-curl -X POST "http://localhost:8003/images?width=800&height=600"
-curl -o art.png http://localhost:8003/images/<cid>
-```
+## Локальный запуск (без Docker)
 
-Data lives in the `db1-data` / `db2-data` volumes and survives container
-restarts (`docker compose down` keeps them; `down -v` wipes them).
+Для запуска системы без Docker используется in-memory хранилище. Это позволяет продемонстрировать всю логику репликации без необходимости поднимать PostgreSQL.
 
-### Third node (discovery demo)
+### Быстрый запуск (Windows)
 
-```bash
-docker compose -f docker-compose.yml -f docker-compose.third-node.yml up -d --build
-curl http://localhost:8002/peers   # node3 appears without touching node2's config
-```
+Выполнить скрипт, который автоматически запустит две ноды и клиент в отдельных окнах:
 
-## Tests
+    start_all.bat
 
-```bash
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements-dev.txt
+### Ручной запуск
 
-pytest                  # unit: chunking, CID, assembly, image generator
-pytest -m integration   # replication scenario, one command
-```
+Открыть три отдельных терминала и выполнить команды.
 
-The integration test brings the stack up (`docker compose up -d --build`),
-uploads a random file to node1, waits for replication, stops node1 via
-`docker compose stop`, downloads the file from node2, compares the bytes and
-starts node1 again. Ports 8001/8002 must be free.
+**Терминал 1 — Нода 1 (Seed):**
 
-## Configuration
+    set PYTHONPATH=node
+    set IPFS_SELF_URL=http://127.0.0.1:8001
+    python -m uvicorn ipfs_node.main_inmem:app --host 127.0.0.1 --port 8001
 
-Node (`ipfs-node`):
+**Терминал 2 — Нода 2 (Peer):**
 
-| Env               | Meaning                                  |
-|-------------------|------------------------------------------|
-| IPFS_DATABASE_URL | Postgres DSN                             |
-| IPFS_SELF_URL     | How peers reach this node                |
-| IPFS_PEER         | Seed peer address, optional              |
-| IPFS_CHUNK_SIZE   | Chunk size in bytes, default 262144      |
+    set PYTHONPATH=node
+    set IPFS_SELF_URL=http://127.0.0.1:8002
+    set IPFS_PEER=http://127.0.0.1:8001
+    python -m uvicorn ipfs_node.main_inmem:app --host 127.0.0.1 --port 8002
 
-Uploader: `IPFS_NODE_URL` (default `http://node1:8000`).
+**Терминал 3 — Uploader:**
 
-## Layout
+    set PYTHONPATH=uploader
+    set IPFS_NODE_URL=http://127.0.0.1:8001
+    python -m uvicorn uploader.main:app --host 127.0.0.1 --port 8000
 
-```
-node/ipfs_node/
-  main.py       app + lifespan (DB pool, peer announcer)
-  routes.py     HTTP endpoints
-  service.py    upload / resolve / assemble logic
-  storage.py    Postgres blocks + manifests
-  peers.py      peer registry, push/pull, gossip
-  chunking.py   chunks, CIDs, manifests (pure functions)
-  config.py     env settings
-uploader/uploader/
-  main.py       generate-and-upload API
-  drawing.py    PNG generator
-tests/          unit tests + integration scenario
-```
+После запуска открыть Swagger UI:
 
-## Limitations
+- Node 1: http://127.0.0.1:8001/docs
+- Node 2: http://127.0.0.1:8002/docs
+- Uploader: http://127.0.0.1:8000/docs
 
-Uploads are read fully into memory; there is no auth, and CIDs are plain
-hex SHA-256 rather than CIDv1. Fine for a demo, not for production.
+## Развертывание с Docker
+
+Запускает две независимые ноды и базу данных PostgreSQL:
+
+    docker compose up -d --build
+
+Endpoints:
+
+- Node 1: http://127.0.0.1:8001/docs
+- Node 2: http://127.0.0.1:8002/docs
+- Uploader: http://127.0.0.1:8000/docs
+
+## Тестирование
+
+Запуск всех тестов (юнит-тесты чанкинга + интеграционный тест P2P-репликации в памяти):
+
+    python -m pytest -v
+
+Ожидается: `16 passed` (15 юнит-тестов + 1 интеграционный тест).
+
+## API
+
+### Uploader (`:8000`)
+
+- `POST /images` — генерация изображения и загрузка в ноду. Возвращает CID манифеста.
+- `GET /images/{cid}` — скачивание изображения по CID.
+
+### IPFS Node (`:8001`, `:8002`)
+
+- `PUT /files` — загрузка файла (разбиение на чанки, сохранение блоков и манифеста).
+- `GET /files/{cid}` — получение файла (сборка из чанков, при отсутствии локально — автоматический запрос к пирам).
+- `POST /peers` — регистрация пира в сети.
+
+## Структура проекта
+
+    mini-ipfs/
+    ├── node/ipfs_node/       # Ядро ноды (chunking, storage, service, routes)
+    ├── uploader/uploader/    # Клиентский сервис загрузки
+    ├── tests/                # Юнит- и интеграционные тесты
+    ├── docker-compose.yml    # Конфигурация для развертывания кластера
+    ├── start_all.bat         # Скрипт быстрого запуска in-memory кластера
+    └── requirements-dev.txt  # Зависимости
